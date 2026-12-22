@@ -1,0 +1,260 @@
+# Shared App Store pipeline for my Apple apps. Each app repo calls it from its own
+# .github/workflows/appstore.yml, which owns the triggers:
+#
+#   on:
+#     workflow_dispatch:                 # "Run workflow": unit tests, then upload to TestFlight
+#     push:
+#       tags: ["v[0-9]+.[0-9]+.[0-9]+"]  # same build at that version, then submit for review
+#   permissions:
+#     contents: read
+#   jobs:
+#     release:
+#       uses: PaulGoldschmidt/.github/.github/workflows/appstore.yml@main
+#       with:
+#         project: myapp/myapp.xcodeproj
+#         app-id: com.example.myapp
+#         targets: myapp iOS
+#         unit-tests: myappTests
+#       secrets:
+#         ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+#         ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+#         ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+#         SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+#         SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+#
+# On a tag, the GitHub Release text (else the annotated tag message) becomes "What's New" (en-US).
+name: App Store
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Path to the .xcodeproj
+        type: string
+        required: true
+      app-id:
+        description: Bundle identifier of the App Store app
+        type: string
+        required: true
+      targets:
+        description: 'One "scheme platform" per line, platform iOS or macOS. Each is archived and uploaded; the first one also runs the tests.'
+        type: string
+        required: true
+      unit-tests:
+        description: Test target to limit the test run to; empty runs every test in the scheme
+        type: string
+        default: ""
+    secrets:
+      ASC_KEY_ID:
+        required: true
+      ASC_ISSUER_ID:
+        required: true
+      ASC_KEY_P8:
+        required: true
+      SIGNING_CERT_P12:
+        required: true
+      SIGNING_CERT_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PROJECT: ${{ inputs.project }}
+  TARGETS: ${{ inputs.targets }}
+
+jobs:
+  build:
+    # Xcode 27 image (arm64): iPhone Duo only gives apps their native layout when they are built with
+    # the iOS 27.1 SDK or later, and App Store Connect requires the iOS 27 SDK from April 2027.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer # pinned: the image default can move
+      MIN_IOS_SDK: "27.1"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check toolchain
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "$(xcodebuild -version | head -1), iOS SDK $SDK" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(printf '%s\n' "$MIN_IOS_SDK" "$SDK" | sort -V | head -1)" = "$MIN_IOS_SDK" ] \
+            || { echo "::error::iOS SDK $SDK is older than $MIN_IOS_SDK; iPhone Duo would run the app letterboxed"; exit 1; }
+
+      - name: Pick version and build number
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            # TestFlight builds are the next patch after the highest release tag (highest pbxproj value before the first tag)
+            LATEST=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+            [ -n "$LATEST" ] || LATEST=$(grep -oE 'MARKETING_VERSION = [0-9.]+' "$PROJECT/project.pbxproj" | cut -d' ' -f3 | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+            VERSION=$(echo "$LATEST" | awk -F. '{print $1"."$2"."$3+1}')
+          fi
+          # UTC date.time (20261219.143552): unique and always increasing, so no App Store Connect lookup or locking
+          T=$(date -u +%Y%m%d%H%M%S)
+          BUILD="${T:0:8}.$((10#${T:8}))"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "### $VERSION ($BUILD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Test
+        env:
+          UNIT_TESTS: ${{ inputs.unit-tests }}
+        run: |
+          read -r SCHEME PLATFORM <<< "$TARGETS"
+          ONLY=()
+          [ -z "$UNIT_TESTS" ] || ONLY=(-only-testing:"$UNIT_TESTS")
+          if [ "$PLATFORM" = macOS ]; then
+            xcodebuild test -project "$PROJECT" -scheme "$SCHEME" -destination 'platform=macOS' "${ONLY[@]}" -quiet \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          else
+            # any available iPhone: runner images change their preinstalled models
+            DEVICES=$(xcrun simctl list devices available)
+            UDID=$(echo "$DEVICES" | grep iPhone | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -1)
+            [ -n "$UDID" ] || { echo "$DEVICES"; exit 1; }
+            echo "Testing on: $(echo "$DEVICES" | grep "$UDID" | sed -E 's/ \(.*//; s/^ +//')" >> "$GITHUB_STEP_SUMMARY"
+            xcodebuild test -project "$PROJECT" -scheme "$SCHEME" -destination "platform=iOS Simulator,id=$UDID" "${ONLY[@]}" -quiet \
+              CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+          fi
+
+      # The archive needs a development identity; without a stored one Xcode mints a new certificate every run.
+      # Distribution signing is cloud-managed via the API key unless the .p12 also carries distribution identities.
+      - name: Signing setup
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          echo "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+          echo "$SIGNING_CERT_P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          PW=$(openssl rand -hex 16)
+          security create-keychain -p "$PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PW" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing.p12" -P "$SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$PW" "$KEYCHAIN" > /dev/null
+          security list-keychain -d user -s "$KEYCHAIN"
+
+      - name: Archive and upload
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.version.outputs.build }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>7BU39J4HMU</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict>
+          </plist>
+          EOF
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          ship() { # scheme, platform
+            case "$2" in iOS|macOS) ;; *) echo "::error::Unknown platform '$2' in targets (iOS or macOS)"; exit 1 ;; esac
+            xcodebuild archive -project "$PROJECT" -scheme "$1" -destination "generic/platform=$2" -archivePath "$RUNNER_TEMP/$1.xcarchive" -quiet \
+              MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" "${AUTH[@]}"
+            if [ "$2" = iOS ]; then
+              # Fail before uploading anything built with an SDK that letterboxes on iPhone Duo
+              APP=("$RUNNER_TEMP/$1.xcarchive"/Products/Applications/*.app)
+              SDK=$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "${APP[0]}/Info.plist")
+              SDK="${SDK#iphoneos}"
+              [ "$(printf '%s\n' "$MIN_IOS_SDK" "$SDK" | sort -V | head -1)" = "$MIN_IOS_SDK" ] \
+                || { echo "::error::$1 was built with iOS SDK $SDK, older than $MIN_IOS_SDK"; exit 1; }
+            fi
+            xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/$1.xcarchive" -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/$1-export" "${AUTH[@]}"
+          }
+          while read -r SCHEME PLATFORM; do
+            [ -z "$SCHEME" ] || ship "$SCHEME" "$PLATFORM" < /dev/null
+          done <<< "$TARGETS"
+
+  # Linux on purpose: this job mostly waits for Apple to process the builds, and macOS minutes bill 10x.
+  submit:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install fastlane --no-document
+      - name: Submit for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ inputs.app-id }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD: ${{ needs.build.outputs.build }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          # What's New: GitHub Release text, else the annotated tag message (the lane has a generic fallback)
+          RELEASE_NOTES=$(gh release view "$GITHUB_REF_NAME" --json body -q .body 2>/dev/null || true)
+          if [ -z "$RELEASE_NOTES" ]; then
+            # checkout leaves only a lightweight copy of the tag; fetch the real one to read its message
+            git fetch -q --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+            if [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ]; then
+              RELEASE_NOTES=$(git cat-file tag "$GITHUB_REF_NAME" | sed -e '1,/^$/d' -e '/^-----BEGIN .*SIGNATURE-----/,$d')
+            fi
+          fi
+          export RELEASE_NOTES
+          mkdir -p "$RUNNER_TEMP/fastlane"
+          cat > "$RUNNER_TEMP/fastlane/Fastfile" <<'EOF'
+          # Creates the App Store version per platform, sets What's New, submits for review, releases on approval.
+          lane :submit do
+            app_store_connect_api_key(
+              key_id: ENV.fetch("ASC_KEY_ID"),
+              issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+              key_content: ENV.fetch("ASC_KEY_P8")
+            )
+            notes = ENV["RELEASE_NOTES"].to_s.strip
+            notes = "Bug fixes and performance improvements." if notes.empty?
+            app = Spaceship::ConnectAPI::App.find(ENV.fetch("APP_ID")) or UI.user_error!("No App Store Connect app for #{ENV["APP_ID"]}")
+            platforms = ENV.fetch("TARGETS").lines.map(&:split).reject(&:empty?).map { |_, p| { "iOS" => "ios", "macOS" => "osx" }.fetch(p) }
+
+            platforms.each do |platform|
+              # deliver looks up an explicit build number once and fails ("does not exist") while Apple
+              # is still processing the upload; it only waits when it picks the latest build. Wait for
+              # this exact build instead, with the same watcher deliver and pilot use.
+              FastlaneCore::BuildWatcher.wait_for_build_processing_to_be_complete(
+                app_id: app.id,
+                platform: platform,
+                app_version: ENV.fetch("VERSION"),
+                build_version: ENV.fetch("BUILD"),
+                poll_interval: 30,
+                return_spaceship_testflight_build: false
+              )
+
+              deliver(
+                app_identifier: ENV.fetch("APP_ID"),
+                platform: platform,
+                app_version: ENV.fetch("VERSION"),
+                build_number: ENV.fetch("BUILD"),
+                release_notes: { "en-US" => notes },
+                skip_binary_upload: true,
+                skip_screenshots: true,
+                submit_for_review: true,
+                automatic_release: true,
+                reject_if_possible: true, # a newer tag replaces a submission still waiting for review
+                run_precheck_before_submit: false, # precheck can't run with an API key when the app has in-app purchases
+                force: true # skip the interactive HTML preview
+              )
+            end
+          end
+          EOF
+          cd "$RUNNER_TEMP" && fastlane submit
