@@ -15,6 +15,7 @@
 #         app-id: com.example.myapp
 #         targets: myapp iOS
 #         unit-tests: myappTests
+#         runs-on: self-hosted           # optional, default: GitHub's xcode-27 image
 #       secrets:
 #         ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
 #         ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -44,6 +45,10 @@ on:
         description: Test target to limit the test run to; empty runs every test in the scheme
         type: string
         default: ""
+      runs-on:
+        description: Runner label for the build job, e.g. self-hosted; the submit job always runs on ubuntu-latest
+        type: string
+        default: xcode-27
     secrets:
       ASC_KEY_ID:
         required: true
@@ -65,12 +70,11 @@ env:
 
 jobs:
   build:
-    # Xcode 27 image (arm64): iPhone Duo only gives apps their native layout when they are built with
-    # the iOS 27.1 SDK or later, and App Store Connect requires the iOS 27 SDK from April 2027.
-    runs-on: xcode-27
+    # iPhone Duo only gives apps their native layout when they are built with the iOS 27.1 SDK or later,
+    # and App Store Connect requires the iOS 27 SDK from April 2027; Check toolchain enforces it on any runner.
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer # pinned: the image default can move
       MIN_IOS_SDK: "27.1"
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -80,6 +84,12 @@ jobs:
 
       - name: Check toolchain
         run: |
+          # Pin Xcode where GitHub's image has it (its default can move); self-hosted Macs use their selected Xcode
+          XCODE=/Applications/Xcode_27.2.app
+          if [ -d "$XCODE" ]; then
+            export DEVELOPER_DIR="$XCODE/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           SDK=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "$(xcodebuild -version | head -1), iOS SDK $SDK" | tee -a "$GITHUB_STEP_SUMMARY"
           [ "$(printf '%s\n' "$MIN_IOS_SDK" "$SDK" | sort -V | head -1)" = "$MIN_IOS_SDK" ] \
@@ -139,8 +149,10 @@ jobs:
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$PW" "$KEYCHAIN"
           security import "$RUNNER_TEMP/signing.p12" -P "$SIGNING_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm "$RUNNER_TEMP/signing.p12"
           security set-key-partition-list -S apple-tool:,apple: -k "$PW" "$KEYCHAIN" > /dev/null
-          security list-keychain -d user -s "$KEYCHAIN"
+          # Prepend to the search list instead of replacing it: on a self-hosted Mac it holds the user's own keychains
+          { echo "\"$KEYCHAIN\""; security list-keychains -d user; } | xargs security list-keychains -d user -s
 
       - name: Archive and upload
         env:
@@ -180,6 +192,13 @@ jobs:
           while read -r SCHEME PLATFORM; do
             [ -z "$SCHEME" ] || ship "$SCHEME" "$PLATFORM" < /dev/null
           done <<< "$TARGETS"
+
+      # Self-hosted Macs keep their keychain search list and files between jobs
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/signing.p12"
 
   # Linux on purpose: this job mostly waits for Apple to process the builds, and macOS minutes bill 10x.
   submit:
